@@ -650,7 +650,7 @@ async function boot(){
 }
 function softRender(){
   const r = currentRoute();
-  if (["new","edit","add","import"].includes(r.name)) return;          // never wipe a form in progress
+  if (["new","edit","add","import","data"].includes(r.name)) return;          // never wipe a form in progress
   if (cook.open) return;
   const a = document.activeElement; if (a && a.matches("input,textarea,select") && view.contains(a)) return;
   route();
@@ -1664,11 +1664,34 @@ async function maybeAutoBackup(){
   const all = await listBackups(); const last = all[0]?.createdAt;
   if (!last || (Date.now() - new Date(last)) > 7 * 864e5) backupNow(true);
 }
-async function restore(data){
+/* full export: the snapshot plus every recipe photo stored in this app, embedded as images, so the file can move to another account */
+const blobToDataUrl = b => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(b); });
+async function fullExport(onStep){
+  const snap = snapshot(), photos = {}, missing = [];
+  const withPhoto = S.recipes.filter(r => r.photoUrl && !r.photoUrl.startsWith("data:"));
+  let n = 0;
+  for (const r of withPhoto){
+    onStep?.(`Packing photo ${++n} of ${withPhoto.length}…`);
+    try { const res = await fetch(r.photoUrl); if (!res.ok) throw 0; photos[r.id] = await blobToDataUrl(await res.blob()); } catch { missing.push(r.title); }
+  }
+  return {data: {...snap, version: 3, photos}, missing};
+}
+async function restore(data, onStep){
   if (!data || data.app !== "sazon-sugar" || !data.recipes) throw new Error("not ours");
-  for (const [id, r] of Object.entries(data.recipes)) await S.db.collection("recipes").doc(id).set(r);
-  if (data.inventory) await S.db.doc("kitchen/inventory").set(data.inventory);
+  const entries = Object.entries(data.recipes); let n = 0, photoFails = 0;
+  for (const [id, r0] of entries){
+    const r = {...r0}; onStep?.(`Restoring recipe ${++n} of ${entries.length}…`);
+    const img = data.photos?.[id];
+    if (img && S.assets){
+      try { const blob = await (await fetch(img)).blob(); const a = await S.assets.upload(blob); r.photoUrl = a.url; r.photoId = a.id; }
+      catch { photoFails++; r.photoUrl = ""; r.photoId = ""; }
+    } else if (img && !S.assets){ photoFails++; r.photoUrl = ""; r.photoId = ""; }
+    await S.db.collection("recipes").doc(id).set(r);
+  }
+  if (data.inventory){ onStep?.("Restoring your kitchen…"); await S.db.doc("kitchen/inventory").set(data.inventory); }
   if (data.freezer) await S.db.doc("kitchen/freezer").set(data.freezer);
+  for (const [wk, p] of Object.entries(data.plans || {})) if (p && /^\d{4}-\d{2}-\d{2}$/.test(wk)){ onStep?.("Restoring meal plans…"); await S.db.doc("plans/" + wk).set(p); }
+  return {recipes: entries.length, photos: Object.keys(data.photos || {}).length - photoFails, photoFails};
 }
 async function renderData(){
   const old = S.recipes.filter(r => r.schema !== 2 && SEED.recipes[r.id]);
@@ -1676,24 +1699,31 @@ async function renderData(){
   <section class="wrap editor">
     <span class="label">Your data</span><h1 style="margin-top:4px">Backup &amp; <span class="it">export</span></h1>
     <p class="muted" style="margin:0">Your recipes, plan and kitchen live in this app's hosted database, so every device you sign in on sees the same data. Nothing is kept only in one browser.</p>
-    <section class="panel stack"><h2>Export</h2><p class="muted small" style="margin:0">One JSON file with every recipe, your kitchen inventory, freezer log and meal plans.</p>
-      <div class="row"><button class="btn" id="exp">Download JSON export</button><button class="btn quiet" id="expc">Copy JSON</button></div><div id="expmsg" class="small muted"></div></section>
+    <section class="panel stack"><h2>Export everything</h2><p class="muted small" style="margin:0">One file with every recipe, your photos, kitchen inventory, freezer log and meal plans. Use it as a backup, or to move the app to another account: open the app there, then use Restore from a file.</p>
+      <div class="row"><button class="btn" id="exp">Download everything</button><button class="btn quiet" id="expc">Copy JSON (no photos)</button></div><div id="expmsg" class="small muted"></div></section>
     <section class="panel stack"><h2>Backups</h2><p class="muted small" style="margin:0">A backup is saved automatically once a week (the last 6 are kept). You can also back up now.</p>
       ${S.canWrite ? `<div class="row"><button class="btn" id="bk">Back up now</button></div>` : ""}<div id="bklist" class="muted small">Loading backups…</div></section>
-    ${S.canWrite ? `<section class="panel stack"><h2>Restore from a file</h2><p class="muted small" style="margin:0">Pick a JSON export. Recipes with the same name are replaced; others stay.</p><div class="row"><label class="btn quiet" for="rf">Choose file</label><input type="file" id="rf" accept="application/json,.json" hidden></div><div id="rfmsg"></div></section>` : ""}
+    ${S.canWrite ? `<section class="panel stack"><h2>Restore from a file</h2><p class="muted small" style="margin:0">Pick an export file. Its photos are uploaded into this app. Recipes with the same name are replaced; others stay.</p><div class="row"><label class="btn quiet" for="rf">Choose file</label><input type="file" id="rf" accept="application/json,.json" hidden></div><div id="rfmsg"></div></section>` : ""}
     ${old.length && S.canWrite ? `<section class="panel stack"><h2>Update starter recipes</h2><p class="muted small" style="margin:0">${old.length} recipes were loaded in the old format. Update them to the new format with times, tags and parsed amounts. Your favorites and photos are kept.</p><button class="btn" id="upg">Update ${old.length} recipes</button></section>` : ""}
     <section class="panel"><h2>Preferences</h2><ul class="small" style="margin:6px 0 0;padding-left:18px"><li>Shellfish allergy and no fish: recipes, imports and kitchen items that contain them are flagged. That includes hidden sources like Worcestershire and Caesar dressing (anchovies) and oyster sauce.</li><li>One meat per meal: recipes with more than one meat get a warning.</li><li>Paid services or API keys: none are used.</li></ul></section>
   </section>`;
   const json = () => JSON.stringify(snapshot(), null, 2);
-  $("#exp").onclick = async () => { const f = `sazon-sugar-${todayISO()}.json`;
-    if (!S.downloads){ $("#expmsg").textContent = "Downloads aren't available in this view. Use Copy JSON instead."; return; }
-    try { await S.downloads.save({filename: f, data: json()}); $("#expmsg").textContent = `Saved ${f}`; } catch(e){ $("#expmsg").textContent = e?.code === "dismissed" || e?.code === "declined" ? "Download cancelled." : "Couldn't start the download. Use Copy JSON instead."; } };
+  $("#exp").onclick = async () => { const f = `sazon-sugar-${todayISO()}.json`, msg = $("#expmsg"), btn = $("#exp");
+    if (!S.downloads){ msg.textContent = "Downloads aren't available in this view. Open the app in a claude.ai browser tab and try again."; return; }
+    btn.disabled = true;
+    try {
+      const {data, missing} = await fullExport(t => msg.textContent = t);
+      msg.textContent = "Preparing the file…";
+      await S.downloads.save({filename: f, data: JSON.stringify(data)});
+      msg.textContent = `Saved ${f}: ${Object.keys(data.recipes).length} recipes and ${Object.keys(data.photos).length} photos.` + (missing.length ? ` These photos couldn't be packed: ${missing.join(", ")}.` : "");
+    } catch(e){ msg.textContent = e?.code === "dismissed" || e?.code === "declined" ? "Download cancelled." : "Couldn't make the download. Try again."; }
+    finally { btn.disabled = false; } };
   $("#expc").onclick = async () => { try { await navigator.clipboard.writeText(json()); $("#expmsg").textContent = "Copied. Paste it into a note or file to keep it."; } catch { $("#expmsg").innerHTML = `<textarea rows="6" readonly>${esc(json())}</textarea>`; $("#expmsg textarea").select(); } };
   $("#bk")?.addEventListener("click", async () => { await backupNow(); renderData(); });
   $("#rf")?.addEventListener("change", async e => { const f = e.target.files[0]; if (!f) return; const box = $("#rfmsg");
     try { const data = JSON.parse(await f.text()); const n = Object.keys(data.recipes || {}).length;
       box.innerHTML = `<div class="banner warn">${ICON.warn}<div>Restore ${n} recipes${data.inventory ? ", your kitchen" : ""}${data.freezer ? " and freezer log" : ""} from ${esc(f.name)}? This replaces what's there now.<div class="row" style="margin-top:8px"><button class="btn sm" id="rfy">Restore</button><button class="btn sm quiet" id="rfn">Cancel</button></div></div></div>`;
-      $("#rfn").onclick = () => box.innerHTML = ""; $("#rfy").onclick = async () => { box.textContent = "Restoring…"; try { await restore(data); box.textContent = "Restored."; } catch { box.textContent = "Restore stopped part way. Try again."; } };
+      $("#rfn").onclick = () => box.innerHTML = ""; $("#rfy").onclick = async () => { box.textContent = "Restoring…"; try { const r = await restore(data, t => box.textContent = t); box.textContent = `Restored ${r.recipes} recipes and ${r.photos} photos.` + (r.photoFails ? ` ${r.photoFails} photos couldn't be uploaded; paste them onto those recipes.` : ""); } catch { box.textContent = "Restore stopped part way. Tap Restore again to finish: it's safe to repeat."; } };
     } catch { box.innerHTML = `<div class="banner alert">That file isn't a Sazón & Sugar export.</div>`; } });
   $("#upg")?.addEventListener("click", async () => { const b = $("#upg"); b.disabled = true; let n = 0;
     try { for (const r of old){ const s = SEED.recipes[r.id]; await S.db.collection("recipes").doc(r.id).set({...s, favorite: !!r.favorite, photoUrl: r.photoUrl || "", photoId: r.photoId || ""}); n++; b.textContent = `Updating ${n} of ${old.length}…`; } toast("Recipes updated"); }

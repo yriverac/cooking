@@ -94,7 +94,7 @@ async function boot(){
 }
 function softRender(){
   const r = currentRoute();
-  if (["new","edit","add","import"].includes(r.name)) return;          // never wipe a form in progress
+  if (["new","edit","add","import","data"].includes(r.name)) return;          // never wipe a form in progress
   if (cook.open) return;
   const a = document.activeElement; if (a && a.matches("input,textarea,select") && view.contains(a)) return;
   route();
